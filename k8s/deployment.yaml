@@ -3,23 +3,52 @@ kind: Deployment
 metadata:
   name: pingboard
   labels:
-    app: pingboard
+    app.kubernetes.io/name: pingboard
+    app.kubernetes.io/component: api
 spec:
-  replicas: 1
+  replicas: 2
+  revisionHistoryLimit: 5
+  # Selector is immutable once created: keep it to the one stable label.
   selector:
     matchLabels:
-      app: pingboard
+      app.kubernetes.io/name: pingboard
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0 # never drop below desired capacity during a rollout
   template:
     metadata:
       labels:
-        app: pingboard-api
+        app.kubernetes.io/name: pingboard
+        app.kubernetes.io/component: api
     spec:
+      automountServiceAccountToken: false # the app never talks to the API server
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        # Prefer spreading replicas across nodes; still schedules on a 1-node cluster.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: pingboard
       containers:
         - name: pingboard
-          image: pingboard:latest
-          imagePullPolicy: Always
+          # Local image (kind load / minikube image load). In a real cluster this would be
+          # a registry image pinned by digest, e.g. ghcr.io/<org>/pingboard@sha256:...
+          image: pingboard:0.1.0
+          imagePullPolicy: IfNotPresent
           ports:
-            - containerPort: 5000
+            - name: http
+              containerPort: 8080
+              protocol: TCP
           env:
             - name: PORT
               value: "8080"
@@ -28,11 +57,56 @@ spec:
             - name: STARTUP_DELAY_SECONDS
               value: "10"
             - name: API_TOKEN
-              value: changeme-super-secret
+              valueFrom:
+                secretKeyRef:
+                  name: pingboard # created out of band, never committed (see NOTES.md)
+                  key: API_TOKEN
+          # Up to 60s for the process to start answering; liveness only begins after this.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          # Restart only if the process stops answering for ~30s.
           livenessProbe:
             httpGet:
-              path: /health
-              port: 5000
-            initialDelaySeconds: 1
-            periodSeconds: 2
-            failureThreshold: 1
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Keep the pod out of the Service until warm-up (STARTUP_DELAY_SECONDS) is done.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              # Let endpoint removal propagate before gunicorn starts shutting down,
+              # so in-flight and just-routed requests are not dropped during rollouts.
+              exec:
+                command: ["sleep", "5"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
