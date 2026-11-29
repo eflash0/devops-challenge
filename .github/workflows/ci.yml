@@ -1,0 +1,214 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: nothing in this pipeline writes to the repo or a registry.
+permissions:
+  contents: read
+
+# A newer push to the same ref makes the older run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13" # keep in step with the Dockerfile base image
+  IMAGE: pingboard:0.1.0 # the tag k8s/deployment.yaml expects
+
+# Third-party actions are pinned to full commit SHAs (tags are mutable).
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: flake8
+        run: flake8
+
+      - name: hadolint (Dockerfile)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: pytest
+        run: pytest -v
+
+  image:
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Check image hygiene (no secrets, non-root)
+        run: |
+          set -euo pipefail
+          docker image ls pingboard
+          user=$(docker image inspect "$IMAGE" --format '{{.Config.User}}')
+          echo "image user: '${user}'"
+          if [ -z "$user" ] || [ "$user" = "root" ] || [ "$user" = "0" ]; then
+            echo "::error::image runs as root"; exit 1
+          fi
+          if docker image inspect "$IMAGE" --format '{{json .Config.Env}}' | grep -qi 'API_TOKEN'; then
+            echo "::error::API_TOKEN is baked into the image config"; exit 1
+          fi
+          if docker history --no-trunc "$IMAGE" | grep -qi 'API_TOKEN'; then
+            echo "::error::API_TOKEN appears in the image history"; exit 1
+          fi
+
+      - name: Smoke test the container
+        run: |
+          set -euo pipefail
+          token=$(openssl rand -hex 16)
+          docker run -d --name pingboard -p 8080:8080 \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+            -e API_TOKEN="$token" "$IMAGE"
+          for _ in $(seq 1 30); do
+            curl -fsS localhost:8080/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          body=$(curl -fsS localhost:8080/healthz); echo "$body"
+          grep -q '"ok"' <<<"$body"
+          body=$(curl -fsS localhost:8080/); echo "$body"
+          grep -q "$GITHUB_SHA" <<<"$body" || { echo "::error::APP_VERSION not set from build arg"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/checks)
+          [ "$code" = 401 ] || { echo "::error::no token: expected 401, got $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer wrong' localhost:8080/api/checks)
+          [ "$code" = 401 ] || { echo "::error::wrong token: expected 401, got $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" localhost:8080/api/checks)
+          [ "$code" = 200 ] || { echo "::error::valid token: expected 200, got $code"; exit 1; }
+
+      - name: Container logs
+        if: always()
+        run: docker logs pingboard || true
+
+      - name: Scan image (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+  k8s-e2e:
+    # Runs exactly the commands documented in NOTES.md against a fresh kind cluster.
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (from the cache the image job filled)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha
+
+      - name: Create kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: pingboard
+
+      - name: Deploy
+        run: |
+          set -euo pipefail
+          token=$(openssl rand -hex 32)
+          echo "::add-mask::$token"
+          echo "API_TOKEN=$token" >> "$GITHUB_ENV"
+          kind load docker-image "$IMAGE" --name pingboard
+          kubectl create secret generic pingboard --from-literal=API_TOKEN="$token"
+          kubectl apply -f k8s/
+          kubectl rollout status deploy/pingboard --timeout=180s
+          kubectl get deploy,rs,pods,svc,endpointslices,pdb -o wide
+
+      - name: Smoke test through the Service
+        run: |
+          set -euo pipefail
+          kubectl port-forward svc/pingboard 8080:80 >/tmp/port-forward.log 2>&1 &
+          for _ in $(seq 1 20); do
+            curl -fsS localhost:8080/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS localhost:8080/healthz; echo
+          curl -fsS -H "Authorization: Bearer $API_TOKEN" localhost:8080/api/checks; echo
+          code=$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/checks)
+          [ "$code" = 401 ] || { echo "::error::no token: expected 401, got $code"; exit 1; }
+
+      - name: Pods stay Ready with 0 restarts
+        run: |
+          set -euo pipefail
+          # Several liveness periods past readiness, so a bad probe would have fired.
+          sleep 45
+          kubectl get pods -l app.kubernetes.io/name=pingboard -o wide
+          restarts=$(kubectl get pods -l app.kubernetes.io/name=pingboard \
+            -o jsonpath='{range .items[*]}{.status.containerStatuses[*].restartCount}{"\n"}{end}' \
+            | awk '{s+=$1} END {print s+0}')
+          [ "$restarts" = 0 ] || { echo "::error::pods restarted $restarts time(s)"; exit 1; }
+          kubectl wait pod -l app.kubernetes.io/name=pingboard --for=condition=Ready --timeout=10s
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get all,events -o wide || true
+          kubectl describe deploy/pingboard || true
+          kubectl describe pods -l app.kubernetes.io/name=pingboard || true
+          kubectl logs -l app.kubernetes.io/name=pingboard --all-containers --tail=100 || true
+          cat /tmp/port-forward.log || true
