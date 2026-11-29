@@ -1,0 +1,8 @@
+# Allowlist: only what the image needs reaches the build context.
+# Keeps .git, .env files, local venvs, tests and manifests out of the image.
+*
+!app/
+!gunicorn.conf.py
+!requirements.txt
+**/__pycache__
+**/*.pyc
