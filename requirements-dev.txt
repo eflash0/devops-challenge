@@ -1,0 +1,11 @@
+# Test and lint tooling. Used locally and in CI, never installed in the image.
+-r requirements.txt
+flake8==7.5.0
+iniconfig==2.3.1
+mccabe==0.7.0
+packaging==26.4
+pluggy==1.7.0
+pycodestyle==2.15.0
+pyflakes==4.1.0
+Pygments==2.21.0
+pytest==9.2.0
