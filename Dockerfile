@@ -9,13 +9,14 @@ FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefee
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+# The venv gets no pip of its own: the system pip installs into it, so no package
+# installer (and none of pip's vendored libraries) ends up in the runtime image.
+RUN python -m venv --without-pip /opt/venv
 WORKDIR /build
 
 # Copy only the lock file first so the dependency layer is cached until it changes.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip --python /opt/venv/bin/python install --no-cache-dir -r requirements.txt
 
 # ---- runtime stage: no build tooling, no tests, no secrets, non-root ----
 FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
@@ -29,8 +30,16 @@ ENV PATH="/opt/venv/bin:$PATH" \
     APP_ENV=production \
     APP_VERSION=${APP_VERSION}
 
-# Fixed numeric UID/GID so Kubernetes runAsNonRoot can verify it.
-RUN groupadd --system --gid 10001 app \
+# - Apply Debian security updates published since the base image was built
+#   (the digest pin keeps the base reproducible; this keeps it patched).
+# - Remove pip: not needed at runtime, and it vendors its own (vulnerable) libraries.
+# - Fixed numeric UID/GID so Kubernetes runAsNonRoot can verify it.
+# hadolint ignore=DL3005
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* \
+ && python -m pip uninstall -y pip \
+ && groupadd --system --gid 10001 app \
  && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
 
 WORKDIR /app
