@@ -1,4 +1,5 @@
 """pingboard - a tiny uptime-check API used for the CloudAid DevOps challenge."""
+import hmac
 import os
 import time
 
@@ -42,8 +43,10 @@ def create_app():
     def checks():
         token = os.environ.get("API_TOKEN", "")
         header = request.headers.get("Authorization", "")
-        if not token or header != f"Bearer {token}":
-            return jsonify(error="unauthorized"), 403
+        # No token configured means nobody is authorised (fail closed).
+        # compare_digest avoids leaking the token through response timing.
+        if not token or not hmac.compare_digest(header.encode(), f"Bearer {token}".encode()):
+            return jsonify(error="unauthorized"), 401, {"WWW-Authenticate": "Bearer"}
         return jsonify(checks=CHECKS)
 
     return app
@@ -52,4 +55,6 @@ def create_app():
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), debug=True)
+    # Local development only; the container runs gunicorn (see gunicorn.conf.py).
+    # Never enable debug here: the Werkzeug debugger allows remote code execution.
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
